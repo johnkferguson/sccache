@@ -39,6 +39,72 @@ fn test_rust_cargo_build_readonly() -> Result<()> {
     test_rust_cargo_cmd_readonly("build", SccacheTest::new(None)?)
 }
 
+/// Cargo sets CARGO_PRIMARY_PACKAGE for `-p itoa` but not when itoa is built as a
+/// dependency. Either build hits the entry the other wrote.
+#[test]
+fn test_rust_cargo_build_primary_package() -> Result<()> {
+    let primary: &[&str] = &["-p", "itoa"];
+    for order in [[primary, &[]], [&[], primary]] {
+        let test_info = SccacheTest::new(None)?;
+        for args in order {
+            cargo_clean(&test_info)?;
+            Command::new(CARGO.as_os_str())
+                .args(["build", "--color=never"])
+                .args(args)
+                .envs(test_info.env.iter().cloned())
+                .current_dir(&test_info.crate_dir)
+                .assert()
+                .try_success()?;
+        }
+        test_info
+            .show_stats()?
+            .try_stdout(
+                predicates::str::contains(
+                    r#""cache_hits":{"counts":{"Rust":1},"adv_counts":{"rust":1}}"#,
+                )
+                .from_utf8(),
+            )?
+            .try_success()?;
+    }
+    Ok(())
+}
+
+/// With SCCACHE_RUST_CRATE_TYPE_ALLOW_HASH in the build environment the bin is
+/// cached along with the libraries, and the binary restored from the cache runs.
+#[test]
+fn test_rust_cargo_build_crate_type_allow_hash() -> Result<()> {
+    let test_info = SccacheTest::new(Some(&[(
+        "SCCACHE_RUST_CRATE_TYPE_ALLOW_HASH",
+        "test".into(),
+    )]))?;
+    for _ in 0..2 {
+        cargo_clean(&test_info)?;
+        Command::new(CARGO.as_os_str())
+            .args(["build", "--color=never"])
+            .envs(test_info.env.iter().cloned())
+            .current_dir(&test_info.crate_dir)
+            .assert()
+            .try_success()?;
+    }
+    test_info
+        .show_stats()?
+        .try_stdout(
+            predicates::str::contains(
+                r#""cache_hits":{"counts":{"Rust":3},"adv_counts":{"rust":3}}"#,
+            )
+            .from_utf8(),
+        )?
+        .try_success()?;
+    Command::new(CARGO.as_os_str())
+        .args(["run", "--color=never"])
+        .envs(test_info.env.iter().cloned())
+        .current_dir(&test_info.crate_dir)
+        .assert()
+        .try_stderr(predicates::str::contains("Compiling").not())?
+        .try_success()?;
+    Ok(())
+}
+
 #[test]
 #[cfg(unix)]
 fn test_run_log_no_perm() -> Result<()> {
@@ -506,6 +572,11 @@ fn test_rust_cargo_dep_info_from_other_checkout() -> Result<()> {
 /// so the checkout's path reaches both crates' keys through the cwd,
 /// `CARGO_MANIFEST_DIR` and the dependency's `OUT_DIR` env-dep.
 fn write_out_dir_crate(checkout: &Path) -> Result<()> {
+    write_out_dir_crate_with_lib(checkout, "pub fn answer() -> u32 { dep::ANSWER }\n")
+}
+
+/// [`write_out_dir_crate`] with `lib_rs` as the crate's own source.
+fn write_out_dir_crate_with_lib(checkout: &Path, lib_rs: &str) -> Result<()> {
     let package = |name: &str| {
         format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
     };
@@ -515,10 +586,7 @@ fn write_out_dir_crate(checkout: &Path) -> Result<()> {
         checkout.join("Cargo.toml"),
         package("out-dir-test") + "\n[dependencies]\ndep = { path = \"dep\" }\n",
     )?;
-    fs::write(
-        checkout.join("src/lib.rs"),
-        "pub fn answer() -> u32 { dep::ANSWER }\n",
-    )?;
+    fs::write(checkout.join("src/lib.rs"), lib_rs)?;
     fs::write(checkout.join("dep/Cargo.toml"), package("dep"))?;
     fs::write(
         checkout.join("dep/build.rs"),
@@ -627,6 +695,131 @@ fn test_rust_cargo_basedirs_from_compile_env() -> Result<()> {
         )?
         .try_success()?;
 
+    Ok(())
+}
+
+/// A crate that keeps `env!("CARGO_MANIFEST_DIR")`, built from two checkouts using
+/// per-compile `SCCACHE_BASEDIRS`, misses in the second one and so runs with its own
+/// path. Its dependency, which only includes from `OUT_DIR`, still hits.
+#[test]
+fn test_rust_cargo_basedirs_manifest_dir_not_shared() -> Result<()> {
+    let test_info = SccacheTest::new(None)?;
+    let tempdir = real_tempdir(&test_info)?;
+    let [a, b] = ["a", "b"].map(|name| tempdir.join(name));
+    restart_sccache(&test_info, None)?;
+
+    for checkout in [&a, &b] {
+        write_out_dir_crate_with_lib(
+            checkout,
+            "pub fn dir() -> &'static str { let _ = dep::ANSWER; env!(\"CARGO_MANIFEST_DIR\") }\n",
+        )?;
+        fs::write(
+            checkout.join("src/main.rs"),
+            "fn main() { println!(\"{}\", out_dir_test::dir()); }\n",
+        )?;
+    }
+    cargo_build_with_env(&test_info, &a, &[("SCCACHE_BASEDIRS", a.as_os_str())])?;
+    sccache_command()
+        .arg("--zero-stats")
+        .assert()
+        .try_success()?;
+    let target_b = cargo_build_with_env(&test_info, &b, &[("SCCACHE_BASEDIRS", b.as_os_str())])?;
+
+    test_info
+        .show_stats()?
+        .try_stdout(
+            predicates::str::contains(
+                r#""cache_hits":{"counts":{"Rust":1},"adv_counts":{"rust":1}}"#,
+            )
+            .from_utf8(),
+        )?
+        .try_stdout(
+            predicates::str::contains(
+                r#""cache_misses":{"counts":{"Rust":1},"adv_counts":{"rust":1}}"#,
+            )
+            .from_utf8(),
+        )?
+        .try_success()?;
+
+    Command::new(CARGO.as_os_str())
+        .args(["run", "--color=never", "--target-dir"])
+        .arg(&target_b)
+        .envs(test_info.env.iter().cloned())
+        .env("CARGO_BUILD_BUILD_DIR", &target_b)
+        .current_dir(&b)
+        .assert()
+        .try_stdout(predicates::str::diff(format!("{}\n", b.display())))?
+        .try_success()?;
+    Ok(())
+}
+
+/// Write a crate to `checkout` that uses a proc macro from a path dependency.
+/// Cargo passes the proc macro a bare `--extern proc_macro`.
+fn write_proc_macro_crate(checkout: &Path) -> Result<()> {
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    };
+    fs::create_dir_all(checkout.join("src"))?;
+    fs::create_dir_all(checkout.join("pm/src"))?;
+    fs::write(
+        checkout.join("Cargo.toml"),
+        package("proc-macro-test") + "\n[dependencies]\npm = { path = \"pm\" }\n",
+    )?;
+    fs::write(
+        checkout.join("src/lib.rs"),
+        "pub fn answer() -> u32 { pm::answer!() }\n",
+    )?;
+    fs::write(
+        checkout.join("pm/Cargo.toml"),
+        package("pm") + "\n[lib]\nproc-macro = true\n",
+    )?;
+    fs::write(
+        checkout.join("pm/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    "42".parse().unwrap()
+}
+"#,
+    )?;
+    Ok(())
+}
+
+/// A proc macro and the crate using it, built from two checkouts using
+/// per-compile `SCCACHE_BASEDIRS`, both hit in the second one.
+#[test]
+fn test_rust_cargo_basedirs_proc_macro_other_checkout() -> Result<()> {
+    let test_info = SccacheTest::new(Some(&[(
+        "SCCACHE_RUST_CRATE_TYPE_ALLOW_HASH",
+        "test".into(),
+    )]))?;
+    let tempdir = real_tempdir(&test_info)?;
+    let [a, b] = ["a", "b"].map(|name| tempdir.join(name));
+    restart_sccache(&test_info, None)?;
+
+    write_proc_macro_crate(&a)?;
+    cargo_build_with_env(&test_info, &a, &[("SCCACHE_BASEDIRS", a.as_os_str())])?;
+    sccache_command()
+        .arg("--zero-stats")
+        .assert()
+        .try_success()?;
+    write_proc_macro_crate(&b)?;
+    cargo_build_with_env(&test_info, &b, &[("SCCACHE_BASEDIRS", b.as_os_str())])?;
+
+    test_info
+        .show_stats()?
+        .try_stdout(
+            predicates::str::contains(
+                r#""cache_hits":{"counts":{"Rust":2},"adv_counts":{"rust":2}}"#,
+            )
+            .from_utf8(),
+        )?
+        .try_stdout(
+            predicates::str::contains(r#""cache_misses":{"counts":{},"adv_counts":{}}"#)
+                .from_utf8(),
+        )?
+        .try_success()?;
     Ok(())
 }
 
