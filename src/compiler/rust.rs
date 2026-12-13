@@ -2009,6 +2009,73 @@ fn basedirs_verbatim_env_deps<'a>(
     move |var| names.iter().any(|name| env_var_name_matches(var, name))
 }
 
+/// Whether `files` mention `OUT_DIR`, and only as the start of an `include!`,
+/// `include_str!` or `include_bytes!` path: `include!(concat!(env!("OUT_DIR"), "/x.rs"))`,
+/// with any macro delimiter, as in `include! { ... }`. Such an `OUT_DIR` never reaches
+/// the output.
+///
+/// Any other mention, such as `option_env!("OUT_DIR")`, a comment or a `std::env!`
+/// path, or a file that can't be read, gives `false`. An `env!("OUT_DIR")` coming
+/// from another crate's macro is not seen.
+fn out_dir_only_names_includes(files: &[PathBuf]) -> bool {
+    /// `text` without a `!(`, `!{` or `![` at its end, allowing whitespace around the
+    /// `!`, and the delimiter that closes the call.
+    fn strip_call_open(text: &[u8]) -> Option<(&[u8], u8)> {
+        let (text, close) = match text.trim_ascii_end().split_last()? {
+            (b'(', text) => (text, b')'),
+            (b'{', text) => (text, b'}'),
+            (b'[', text) => (text, b']'),
+            _ => return None,
+        };
+        let text = text.trim_ascii_end().strip_suffix(b"!")?;
+        Some((text.trim_ascii_end(), close))
+    }
+
+    /// For an `OUT_DIR` between `before` and `after` that starts a
+    /// `concat!(env!("OUT_DIR"), ...)` passed to another macro, the text up to that
+    /// macro's name.
+    fn outer_call<'a>(before: &'a [u8], after: &[u8]) -> Option<&'a [u8]> {
+        let (before, close) = strip_call_open(before.strip_suffix(b"\"")?)?;
+        let after = after.strip_prefix(b"\"")?.trim_ascii_start();
+        if !after.starts_with(&[close]) {
+            return None;
+        }
+        let (before, _) = strip_call_open(before.strip_suffix(b"env")?)?;
+        let (before, _) = strip_call_open(before.strip_suffix(b"concat")?)?;
+        Some(before)
+    }
+
+    let mut mentioned = false;
+    for file in files {
+        // Dep-info also lists directories tracked by proc macros, which hold no source.
+        if file.is_dir() {
+            continue;
+        }
+        let Ok(text) = fs::read(file) else {
+            return false;
+        };
+        for at in memchr::memmem::find_iter(&text, b"OUT_DIR") {
+            mentioned = true;
+            let names_include = outer_call(&text[..at], &text[at + b"OUT_DIR".len()..])
+                .is_some_and(|before| {
+                    [&b"include"[..], b"include_str", b"include_bytes"]
+                        .iter()
+                        .filter_map(|mac| before.strip_suffix(*mac))
+                        .any(|b| {
+                            // Bytes past ASCII belong to a longer identifier.
+                            !b.last().is_some_and(|&c| {
+                                c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || !c.is_ascii()
+                            })
+                        })
+                });
+            if !names_include {
+                return false;
+            }
+        }
+    }
+    mentioned
+}
+
 #[allow(clippy::suspicious_else_formatting)] // False positive
 #[async_trait]
 impl<T> CompilerHasher<T> for RustHasher
@@ -2253,19 +2320,38 @@ where
         // 8. Environment variables: Hash all environment variables listed in the rustc dep-info
         //    output. Additionally also has all environment variables starting with `CARGO_`,
         //    since those are not listed in dep-info but affect cacheability.
-        //    A crate that bakes a listed env-dep such as `env!("CARGO_MANIFEST_DIR")` into its
-        //    outputs must not hit across checkouts. Stripped values start with a NUL, unlike these.
-        //    With basedirs configured, the compile's Cargo build root counts as one more for
-        //    env-deps: a build script's `OUT_DIR` lives there, outside any checkout.
+        //
+        //    A crate can keep an env-dep's value, as `env!("CARGO_MANIFEST_DIR")` read at run
+        //    time, so a hit on a stripped value would hand it another checkout's path. Only an
+        //    `OUT_DIR` that just names files to include, whose contents are hashed above, is
+        //    stripped (unless listed in `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS`). With basedirs
+        //    configured, the compile's Cargo build root counts as one more for `OUT_DIR`, which
+        //    can live in a shared build-dir outside every checkout. Stripped values start with
+        //    a NUL, unlike verbatim ones.
         env_deps.sort();
         let verbatim = basedirs_verbatim_env_deps(&env_vars, &basedirs);
-        let env_dep_basedirs: Cow<'_, [Vec<u8>]> = match &*basedirs {
-            // No env-deps, nothing to strip: skip the stat calls.
-            all if all.is_empty() || env_deps.is_empty() => Cow::Borrowed(all),
-            all => match cargo_build_root_basedir(&cwd.join(&self.parsed_args.output_dir)) {
-                Some(root) => Cow::Owned(all.iter().cloned().chain([root]).collect()),
-                None => Cow::Borrowed(all),
-            },
+        let out_dir_stripped = match env_deps
+            .iter()
+            .find(|(var, _)| var == "OUT_DIR")
+            .filter(|(var, _)| !basedirs.is_empty() && !verbatim(var))
+        {
+            Some((_, Some(val))) => {
+                let env_dep_basedirs: Cow<'_, [Vec<u8>]> =
+                    match cargo_build_root_basedir(&cwd.join(&self.parsed_args.output_dir)) {
+                        Some(root) => Cow::Owned(basedirs.iter().cloned().chain([root]).collect()),
+                        None => Cow::Borrowed(&basedirs),
+                    };
+                match strip_basedirs_os(val, &env_dep_basedirs) {
+                    Cow::Owned(stripped) => {
+                        let files = source_files.clone();
+                        pool.spawn_blocking(move || out_dir_only_names_includes(&files))
+                            .await?
+                            .then_some(stripped)
+                    }
+                    Cow::Borrowed(_) => None,
+                }
+            }
+            _ => None,
         };
         for (var, val) in env_deps.iter() {
             var.hash(&mut HashToDigest { digest: &mut m });
@@ -2276,12 +2362,11 @@ where
                 continue;
             };
             m.update(b"=");
-            if verbatim(var) {
-                val.hash(&mut HashToDigest { digest: &mut m });
-            } else {
-                strip_basedirs_os(val, &env_dep_basedirs)
-                    .hash(&mut HashToDigest { digest: &mut m });
+            match &out_dir_stripped {
+                Some(stripped) if var == "OUT_DIR" => stripped.as_os_str(),
+                _ => val.as_os_str(),
             }
+            .hash(&mut HashToDigest { digest: &mut m });
         }
         let mut env_vars: Vec<_> = env_vars
             .iter()
@@ -5147,6 +5232,13 @@ foo.rs:
         }
     }
 
+    fn includes_out_dir(root: &Path) -> Result<()> {
+        create_file(root, "foo.rs", |mut f| {
+            f.write_all(b"include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\"));\n")
+        })?;
+        Ok(())
+    }
+
     /// The same crate in two checkouts, keyed alike once both roots are basedirs.
     #[test]
     fn test_equal_hashes_basedirs() {
@@ -5174,7 +5266,7 @@ foo.rs:
                     ("CARGO_OUTSIDE".into(), outside.into()),
                 ],
                 &[("OUT_DIR", Some(root.join("target").join("out").into()))],
-                nothing,
+                includes_out_dir,
                 MockStorage::new(None, false).with_basedirs(basedirs),
             )
         }
@@ -5292,15 +5384,27 @@ foo.rs:
 
     /// Two workspaces whose Cargo build directories lie outside every basedir (one shared
     /// `build-dir` per workspace hash) key a build script's `OUT_DIR` alike once any basedir
-    /// is configured, and stay apart without one or without a build directory marker.
+    /// is configured and `OUT_DIR` only names `include!` paths, and stay apart without a
+    /// basedir, without a build directory marker, or when `OUT_DIR` is read as a value.
     #[test]
     fn test_equal_hashes_out_dir_in_cargo_build_root() {
-        fn key(f: &TestFixture, ws: &str, marker: Option<&str>, basedirs: Vec<Vec<u8>>) -> String {
+        fn key(
+            f: &TestFixture,
+            ws: &str,
+            marker: Option<&str>,
+            src: &str,
+            env_basedirs: Option<&OsStr>,
+            basedirs: Vec<Vec<u8>>,
+        ) -> String {
             let build_root = f.tempdir.path().join(ws);
             fs::create_dir_all(build_root.join("debug/build/foo-1/out")).unwrap();
             if let Some(marker) = marker {
                 fs::write(build_root.join(marker), "{}").unwrap();
             }
+            let env_vars: Vec<(OsString, OsString)> = env_basedirs
+                .into_iter()
+                .map(|v| ("SCCACHE_BASEDIRS".into(), v.into()))
+                .collect();
             hash_key_with(
                 f,
                 &[
@@ -5315,44 +5419,79 @@ foo.rs:
                     "--crate-type".into(),
                     "lib".into(),
                 ],
-                &[],
+                &env_vars,
                 &[(
                     "OUT_DIR",
                     Some(build_root.join("debug/build/foo-1/out").into()),
                 )],
-                nothing,
+                |root| {
+                    create_file(root, "foo.rs", |mut f| f.write_all(src.as_bytes()))?;
+                    Ok(())
+                },
                 MockStorage::new(None, false).with_basedirs(basedirs),
             )
         }
 
+        let inc = "include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\"));";
         for marker in [".rustc_info.json", CACHEDIR_TAG_FILE_NAME] {
             let f = TestFixture::new();
-            let key = |ws, basedirs| key(&f, ws, Some(marker), basedirs);
-            assert_ne!(key("ws-a", vec![]), key("ws-b", vec![]));
             let any = vec![basedir(&f.tempdir.path().join("checkouts"))];
-            assert_eq!(key("ws-a", any.clone()), key("ws-b", any));
+            assert_ne!(
+                key(&f, "ws-a", Some(marker), inc, None, vec![]),
+                key(&f, "ws-b", Some(marker), inc, None, vec![])
+            );
+            assert_eq!(
+                key(&f, "ws-a", Some(marker), inc, None, any.clone()),
+                key(&f, "ws-b", Some(marker), inc, None, any.clone())
+            );
+            // Works with per-compile `SCCACHE_BASEDIRS` too.
+            let checkout = f.tempdir.path().join("checkouts");
+            assert_eq!(
+                key(
+                    &f,
+                    "ws-a",
+                    Some(marker),
+                    inc,
+                    Some(checkout.as_os_str()),
+                    vec![]
+                ),
+                key(
+                    &f,
+                    "ws-b",
+                    Some(marker),
+                    inc,
+                    Some(checkout.as_os_str()),
+                    vec![]
+                )
+            );
+            // Reading `OUT_DIR` as a value keeps the workspaces keyed apart.
+            let read = "const D: &str = env!(\"OUT_DIR\");";
+            assert_ne!(
+                key(&f, "ws-a", Some(marker), read, None, any.clone()),
+                key(&f, "ws-b", Some(marker), read, None, any)
+            );
         }
         let f = TestFixture::new();
         let any = vec![basedir(&f.tempdir.path().join("checkouts"))];
         assert_ne!(
-            key(&f, "ws-a", None, any.clone()),
-            key(&f, "ws-b", None, any)
+            key(&f, "ws-a", None, inc, None, any.clone()),
+            key(&f, "ws-b", None, inc, None, any)
         );
     }
 
     /// `option_env!("Y")` is `None` when `Y` is unset and `Some("")` when it is empty,
     /// which rustc writes as `# env-dep:Y` and `# env-dep:Y=`. A crate that read it in
     /// one state must not be served the output of another, whether that is an empty
-    /// value, some other value or one equal to a basedir.
+    /// value, some other value or a stripped `OUT_DIR` equal to a basedir.
     #[test]
     fn test_hash_unset_env_dep_is_keyed_apart() {
         let f = TestFixture::new();
         let root = f.tempdir.path().to_owned();
-        // rustc reads `Y` from the environment, so a set `Y` is there too. Without
+        // rustc reads the var from the environment, so a set value is there too. Without
         // it both compiles share a dep-info key and the second reuses the first's.
-        let key = |val: Option<OsString>| {
+        let key = |var: &'static str, val: Option<OsString>, pre: fn(&Path) -> Result<()>| {
             let env_vars: Vec<(OsString, OsString)> =
-                val.iter().map(|v| ("Y".into(), v.clone())).collect();
+                val.iter().map(|v| (var.into(), v.clone())).collect();
             hash_key_with(
                 &f,
                 &[
@@ -5367,42 +5506,57 @@ foo.rs:
                     "lib",
                 ],
                 &env_vars,
-                &[("Y", val)],
-                nothing,
+                &[(var, val)],
+                pre,
                 MockStorage::new(None, false).with_basedirs(vec![basedir(&root)]),
             )
         };
-        let unset = key(None);
-        let empty = key(Some("".into()));
-        assert_ne!(unset, empty);
-        assert_ne!(unset, key(Some("x".into())));
-        assert_ne!(unset, key(Some(root.clone().into())));
-        assert_ne!(empty, key(Some("x".into())));
-        // The same state keeps its key.
-        assert_eq!(unset, key(None));
-        assert_eq!(empty, key(Some("".into())));
+        for (var, pre) in [
+            ("Y", nothing as fn(&Path) -> Result<()>),
+            ("OUT_DIR", includes_out_dir as fn(&Path) -> Result<()>),
+        ] {
+            let unset = key(var, None, pre);
+            let empty = key(var, Some("".into()), pre);
+            assert_ne!(unset, empty, "{var}");
+            assert_ne!(unset, key(var, Some("x".into()), pre), "{var}");
+            assert_ne!(unset, key(var, Some(root.clone().into()), pre), "{var}");
+            assert_ne!(empty, key(var, Some("x".into()), pre), "{var}");
+            assert_ne!(empty, key(var, Some(root.clone().into()), pre), "{var}");
+            // The same state keeps its key.
+            assert_eq!(unset, key(var, None, pre), "{var}");
+            assert_eq!(empty, key(var, Some("".into()), pre), "{var}");
+        }
     }
 
-    /// SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS keeps a crate that read a listed env-dep keyed
-    /// per checkout; other crates still share their key across checkouts.
-    #[test]
-    fn test_hash_basedirs_verbatim_env_deps() {
-        // `reads` is the name the crate read `CARGO_MANIFEST_DIR` under, if any.
+    /// A crate that keeps an env-dep under a basedir, as an `env!` path read at
+    /// run time, keys apart in each checkout, so a hit never hands it another
+    /// checkout's path. An `OUT_DIR` that only names an `include!` still keys alike,
+    /// whether basedirs come from server config or per-compile `SCCACHE_BASEDIRS`.
+    #[test_case("CARGO_MANIFEST_DIR", "", "", false ; "manifest dir")]
+    #[test_case("CARGO_BIN_EXE_foo", "target/debug/foo", "", false ; "bin exe")]
+    #[test_case("CARGO_TARGET_TMPDIR", "target/tmp", "", false ; "target tmpdir")]
+    #[test_case("OUT_DIR", "target/out", "const D: &str = env!(\"OUT_DIR\");", false ; "out dir read")]
+    #[test_case("OUT_DIR", "target/out", "include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\"));", true ; "out dir include")]
+    #[test_case("OUT_DIR", "target/out", "include! { concat!(env!(\"OUT_DIR\"), \"/x.rs\") }", true ; "out dir braced include")]
+    #[test_case("OUT_DIR", "target/out", "include![concat!(env!(\"OUT_DIR\"), \"/x.rs\")];", true ; "out dir bracketed include")]
+    fn test_hash_env_dep_under_basedir(var: &str, sub: &str, src: &str, alike: bool) {
         fn key(
             f: &TestFixture,
-            verbatim: Option<(&str, &OsStr)>,
-            reads: Option<&'static str>,
-            basedirs: &[Vec<u8>],
+            var: &str,
+            sub: &str,
+            src: &str,
+            env_basedirs: Option<&OsStr>,
+            basedirs: Vec<Vec<u8>>,
         ) -> String {
             let root = f.tempdir.path();
-            let mut env_vars: Vec<(OsString, OsString)> = vec![
-                ("CARGO_MANIFEST_DIR".into(), root.into()),
-                // Keeps the remembered dep-info of the kinds of crate apart.
-                ("READS".into(), reads.unwrap_or_default().into()),
-            ];
-            env_vars.extend(verbatim.map(|(var, v)| (var.into(), v.into())));
-            let mut env_deps = vec![("OUT_DIR", Some(root.join("target").join("out").into()))];
-            env_deps.extend(reads.map(|name| (name, Some(root.into()))));
+            let val = if sub.is_empty() {
+                root.to_owned()
+            } else {
+                root.join(sub)
+            };
+            let mut env_vars: Vec<(OsString, OsString)> =
+                vec![("CARGO_MANIFEST_DIR".into(), root.into())];
+            env_vars.extend(env_basedirs.map(|v| ("SCCACHE_BASEDIRS".into(), v.into())));
             hash_key_with(
                 f,
                 &[
@@ -5417,8 +5571,139 @@ foo.rs:
                     "lib",
                 ],
                 &env_vars,
-                &env_deps,
-                nothing,
+                &[(var, Some(val.into()))],
+                |root| {
+                    create_file(root, "foo.rs", |mut f| f.write_all(src.as_bytes()))?;
+                    Ok(())
+                },
+                MockStorage::new(None, false).with_basedirs(basedirs),
+            )
+        }
+
+        let a = TestFixture::new();
+        let b = TestFixture::new();
+        let both = vec![basedir(a.tempdir.path()), basedir(b.tempdir.path())];
+        assert_eq!(
+            key(&a, var, sub, src, None, both.clone()) == key(&b, var, sub, src, None, both),
+            alike
+        );
+        // Same behavior with per-compile `SCCACHE_BASEDIRS` naming only each checkout's root.
+        let a_root = a.tempdir.path().as_os_str();
+        let b_root = b.tempdir.path().as_os_str();
+        assert_eq!(
+            key(&a, var, sub, src, Some(a_root), vec![])
+                == key(&b, var, sub, src, Some(b_root), vec![]),
+            alike
+        );
+    }
+
+    #[test_case("include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));" ; "include parens")]
+    #[test_case("include! { concat!(env!(\"OUT_DIR\"), \"/radix_bases.rs\") }" ; "include braces num-bigint")]
+    #[test_case("include![concat!(env!(\"OUT_DIR\"), \"/a.rs\")];" ; "include brackets")]
+    #[test_case("const S: &str = include_str! (concat!(env!(\"OUT_DIR\"), \"/s\"));" ; "include_str parens")]
+    #[test_case("const S: &str = include_str!{concat!(env!(\"OUT_DIR\"), \"/s\")};" ; "include_str braces")]
+    #[test_case("const S: &str = include_str! [concat!(env!(\"OUT_DIR\"), \"/s\")];" ; "include_str brackets")]
+    #[test_case("const B: &[u8] = include_bytes!\n(concat!(env!(\"OUT_DIR\"), \"/b\"));" ; "include_bytes parens")]
+    #[test_case("const B: &[u8] = include_bytes!\t{ concat!(env!(\"OUT_DIR\"), \"/b\") };" ; "include_bytes braces")]
+    #[test_case("const B: &[u8] = include_bytes![concat!(env!(\"OUT_DIR\"), \"/b\")];" ; "include_bytes brackets")]
+    #[test_case("include ! { concat! [ env! { \"OUT_DIR\" }, \"/a.rs\" ] }" ; "every call braced")]
+    fn test_out_dir_only_names_includes_delimiters(text: &str) {
+        let f = TestFixture::new();
+        let file = create_file(f.tempdir.path(), "lib.rs", |mut f| {
+            f.write_all(text.as_bytes())
+        })
+        .unwrap();
+        assert!(out_dir_only_names_includes(&[file]));
+    }
+
+    #[test]
+    fn test_out_dir_only_names_includes() {
+        let f = TestFixture::new();
+        let check = |texts: &[&str]| {
+            let files = texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    let name = format!("f{i}.rs");
+                    create_file(f.tempdir.path(), &name, |mut f| {
+                        f.write_all(text.as_bytes())
+                    })
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+            out_dir_only_names_includes(&files)
+        };
+        assert!(check(&["include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));"]));
+        assert!(check(&[
+            "mod a {\n    include!(concat!(\n        env!(\"OUT_DIR\"),\n        \"/a.rs\"\n    ));\n}",
+            "const B: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/b\"));",
+            "const C: &str = ::core::include_str!(concat!(env!(\"OUT_DIR\"), \"/c\"));",
+            "no mention",
+        ]));
+        // No mention at all: the env-dep came from somewhere unseen.
+        assert!(!check(&["fn main() {}"]));
+        for other in [
+            "const D: &str = env!(\"OUT_DIR\");",
+            "const D: Option<&str> = option_env!(\"OUT_DIR\");",
+            "include!(concat!(std::env!(\"OUT_DIR\"), \"/a.rs\"));",
+            "my_include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));",
+            "macro_rules! m { ($include:ident) => { $include!(concat!(env!(\"OUT_DIR\"), \"/a\")) } }",
+            "include!(concat!(env!(\"OUT_DIR_X\"), \"/a.rs\"));",
+            "// OUT_DIR",
+            "const D: &str = env![\"OUT_DIR\"];",
+            "const D: &str = env! { \"OUT_DIR\" };",
+            "include!(concat!(env!(\"OUT_DIR\"]), \"/a.rs\"));",
+            "include! < concat!(env!(\"OUT_DIR\"), \"/a.rs\") >",
+            "include_bytes { concat!(env!(\"OUT_DIR\"), \"/b\") }",
+            "my_include! { concat!(env!(\"OUT_DIR\"), \"/a.rs\") }",
+            "macro_rules! m { ($include:ident) => { $include![concat!(env!(\"OUT_DIR\"), \"/a\")] } }",
+            "\u{e9}include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));",
+        ] {
+            assert!(
+                !check(&["include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));", other]),
+                "{other}"
+            );
+        }
+        // A directory tracked by a proc macro holds no source.
+        let mut with_dir = vec![f.tempdir.path().to_owned()];
+        with_dir.push(
+            create_file(f.tempdir.path(), "inc.rs", |mut f| {
+                f.write_all(b"include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));")
+            })
+            .unwrap(),
+        );
+        assert!(out_dir_only_names_includes(&with_dir));
+        assert!(!out_dir_only_names_includes(&[f
+            .tempdir
+            .path()
+            .join("missing.rs")]));
+    }
+
+    /// `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS` can opt `OUT_DIR` out of stripping too,
+    /// even when it only names `include!` paths.
+    #[test]
+    fn test_hash_basedirs_verbatim_env_deps() {
+        fn key(f: &TestFixture, verbatim: Option<(&str, &OsStr)>, basedirs: &[Vec<u8>]) -> String {
+            let root = f.tempdir.path();
+            let mut env_vars: Vec<(OsString, OsString)> =
+                vec![("CARGO_MANIFEST_DIR".into(), root.into())];
+            env_vars.extend(verbatim.map(|(var, v)| (var.into(), v.into())));
+            hash_key_with(
+                f,
+                &[
+                    "--emit",
+                    "link",
+                    "foo.rs",
+                    "--out-dir",
+                    "out",
+                    "--crate-name",
+                    "foo",
+                    "--crate-type",
+                    "lib",
+                ],
+                &env_vars,
+                &[("OUT_DIR", Some(root.join("target").join("out").into()))],
+                includes_out_dir,
                 MockStorage::new(None, false).with_basedirs(basedirs.to_vec()),
             )
         }
@@ -5427,27 +5712,24 @@ foo.rs:
         let b = TestFixture::new();
         let both = [basedir(a.tempdir.path()), basedir(b.tempdir.path())];
         const VAR: &str = "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS";
-        let list = OsStr::new(" CARGO_MANIFEST_DIR,,CARGO_MANIFEST_PATH");
+        let list = OsStr::new(" OUT_DIR,,CARGO_MANIFEST_PATH");
         let names = Some((VAR, list));
-        let reads = Some("CARGO_MANIFEST_DIR");
-        // Unset, the env-dep is stripped and the checkouts share a key.
-        assert_eq!(key(&a, None, reads, &both), key(&b, None, reads, &both));
-        // Listed, a crate that read it is keyed per checkout...
-        assert_ne!(key(&a, names, reads, &both), key(&b, names, reads, &both));
-        // ...one that did not keeps the key it has when unset, as does every crate
-        // without basedirs.
-        assert_eq!(key(&a, names, None, &both), key(&b, None, None, &both));
-        assert_eq!(key(&a, names, reads, &[]), key(&a, None, reads, &[]));
-        // `env!("cargo_manifest_dir")` reads the same variable on Windows only.
-        let lower = Some("cargo_manifest_dir");
+        // Unset, an include-only OUT_DIR is stripped and the checkouts share a key.
+        assert_eq!(key(&a, None, &both), key(&b, None, &both));
+        // Listed, OUT_DIR stays verbatim and keys per checkout.
+        assert_ne!(key(&a, names, &both), key(&b, names, &both));
+        // Without basedirs, listing it changes nothing.
+        assert_eq!(key(&a, names, &[]), key(&a, None, &[]));
+        // Lowercase list entry matches on Windows only.
+        let lower_entry = Some((VAR, OsStr::new("out_dir")));
         assert_eq!(
-            key(&a, names, lower, &both) != key(&b, names, lower, &both),
+            key(&a, lower_entry, &both) != key(&b, lower_entry, &both),
             cfg!(windows)
         );
         // On Windows the list's own variable also matches in lowercase.
         let lower_var = Some(("sccache_basedirs_verbatim_env_deps", list));
         assert_eq!(
-            key(&a, lower_var, reads, &both) != key(&b, lower_var, reads, &both),
+            key(&a, lower_var, &both) != key(&b, lower_var, &both),
             cfg!(windows)
         );
         // An empty or invalid value is ignored.
@@ -5457,10 +5739,7 @@ foo.rs:
         let invalid: &OsStr =
             &<OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800]);
         for value in [OsStr::new(""), invalid] {
-            assert_eq!(
-                key(&a, Some((VAR, value)), reads, &both),
-                key(&b, None, reads, &both)
-            );
+            assert_eq!(key(&a, Some((VAR, value)), &both), key(&b, None, &both));
         }
     }
 
