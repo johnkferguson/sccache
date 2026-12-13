@@ -416,6 +416,11 @@ pub struct RustCompilation {
 pub struct CrateTypes {
     rlib: bool,
     staticlib: bool,
+    /// The value of `SCCACHE_RUST_CRATE_TYPE_ALLOW_HASH` when the crate is linked
+    /// (a bin, dylib, cdylib or proc-macro), which only that variable allows.
+    /// It goes into the hash key, so machines with different linker setups can
+    /// set different values and key apart.
+    linked: Option<String>,
 }
 
 /// Emit types that we will cache.
@@ -1668,11 +1673,20 @@ fn cache_incremental(env_vars: &[(OsString, OsString)]) -> bool {
         .any(|(k, v)| env_var_name_matches(k, "SCCACHE_ALLOW_INCREMENTAL") && v == "cache")
 }
 
+/// Value of `SCCACHE_RUST_CRATE_TYPE_ALLOW_HASH` in the compile's environment, if set.
+fn crate_type_allow_hash(env_vars: &[(OsString, OsString)]) -> Option<String> {
+    env_vars
+        .iter()
+        .find(|(k, _)| env_var_name_matches(k, "SCCACHE_RUST_CRATE_TYPE_ALLOW_HASH"))
+        .map(|(_, v)| v.to_string_lossy().into_owned())
+}
+
 fn parse_arguments(
     arguments: &[OsString],
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
 ) -> CompilerArguments<ParsedArguments> {
+    let allow_hash = crate_type_allow_hash(env_vars);
     let mut args = vec![];
 
     let mut emit: Option<HashSet<String>> = None;
@@ -1682,6 +1696,7 @@ fn parse_arguments(
     let mut crate_types = CrateTypes {
         rlib: false,
         staticlib: false,
+        linked: None,
     };
     let mut extra_filename = None;
     let mut externs = vec![];
@@ -1743,12 +1758,16 @@ fn parse_arguments(
                 others,
             })) => {
                 // We can't cache non-rlib/staticlib crates, because rustc invokes the
-                // system linker to link them, and we don't know about all the linker inputs.
+                // system linker to link them, and we don't know about all the linker inputs,
+                // unless SCCACHE_RUST_CRATE_TYPE_ALLOW_HASH vouches for them.
                 if !others.is_empty() {
-                    let mut others: Vec<&str> = others.iter().map(String::as_str).collect();
-                    others.sort_unstable();
-                    let others_string = others.join(",");
-                    cannot_cache!("crate-type", others_string)
+                    if allow_hash.is_none() {
+                        let mut others: Vec<&str> = others.iter().map(String::as_str).collect();
+                        others.sort_unstable();
+                        let others_string = others.join(",");
+                        cannot_cache!("crate-type", others_string)
+                    }
+                    crate_types.linked = allow_hash.clone();
                 }
                 crate_types.rlib |= rlib;
                 crate_types.staticlib |= staticlib;
@@ -1848,12 +1867,16 @@ fn parse_arguments(
     // If it's not an rlib and not a staticlib then crate-type wasn't passed,
     // so it will usually be inferred as a binary, though the `#![crate_type`
     // annotation may dictate otherwise - either way, we don't know what to do.
-    if let CrateTypes {
-        rlib: false,
-        staticlib: false,
-    } = crate_types
-    {
-        cannot_cache!("crate-type", NO_CRATE_TYPE_PASSED.to_owned())
+    if !crate_types.rlib && !crate_types.staticlib {
+        if allow_hash.is_none() {
+            cannot_cache!("crate-type", NO_CRATE_TYPE_PASSED.to_owned())
+        }
+        crate_types.linked = allow_hash;
+    }
+    // `--print file-names` names a linked crate's binary, not the .rmeta that
+    // `--emit=metadata` writes instead, so a hit couldn't restore it.
+    if crate_types.linked.is_some() && !emit.contains("link") {
+        cannot_cache!("crate-type", "linked crate without --emit=link".to_owned())
     }
     // We won't cache invocations that are outputting anything but
     // linker output and dep-info.
@@ -2299,6 +2322,11 @@ where
             .hash(&mut HashToDigest { digest: &mut m });
         // 10. The version of the compiler.
         self.version.hash(&mut HashToDigest { digest: &mut m });
+        // 11. SCCACHE_RUST_CRATE_TYPE_ALLOW_HASH, if this crate is linked.
+        if let Some(linked) = &self.parsed_args.crate_types.linked {
+            m.update(b"SCCACHE_RUST_CRATE_TYPE_ALLOW_HASH=");
+            m.update(linked.as_bytes());
+        }
 
         // metadata / dep-info don't ever generate binaries, but
         // rustc still makes them appear in the --print
@@ -2527,6 +2555,10 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
 
             // The incremental directory is local state.
             if arguments.iter().any(is_incremental_arg) {
+                return None;
+            }
+            // Linking needs the local linker and system libraries.
+            if self.crate_types.linked.is_some() {
                 return None;
             }
 
@@ -3018,13 +3050,8 @@ impl pkg::InputsPackager for RustInputsPackager {
 
         // If we're just creating an rlib then the only thing inspected inside dependency rlibs is the
         // metadata, in which case we can create a trimmed rlib (which is actually a .a) with the metadata
-        let can_trim_rlibs = matches!(
-            crate_types,
-            CrateTypes {
-                rlib: true,
-                staticlib: false,
-            }
-        );
+        let can_trim_rlibs =
+            crate_types.rlib && !crate_types.staticlib && crate_types.linked.is_none();
 
         let mut builder = tar::Builder::new(wtr);
 
@@ -3930,6 +3957,128 @@ LLVM version: 15.0.2
     }
 
     #[test]
+    fn test_parse_arguments_crate_type_allow_hash() {
+        let parse = |crate_type: Option<&str>, allow_hash: Option<&str>| {
+            let mut args: Vec<OsString> = [
+                "--emit",
+                "link",
+                "foo.rs",
+                "--out-dir",
+                "out",
+                "--crate-name",
+                "foo",
+            ]
+            .map(OsString::from)
+            .to_vec();
+            if let Some(crate_type) = crate_type {
+                args.extend(["--crate-type".into(), crate_type.into()]);
+            }
+            let env_vars: Vec<(OsString, OsString)> = allow_hash
+                .into_iter()
+                .map(|v| ("SCCACHE_RUST_CRATE_TYPE_ALLOW_HASH".into(), v.into()))
+                .collect();
+            parse_arguments(&args, ".".as_ref(), &env_vars)
+        };
+
+        // Linked crates, and a crate with no --crate-type, which rustc
+        // usually builds as a bin.
+        for crate_type in [
+            Some("bin"),
+            Some("proc-macro"),
+            Some("cdylib"),
+            Some("rlib,dylib"),
+            None,
+        ] {
+            assert!(
+                matches!(
+                    parse(crate_type, None),
+                    CompilerArguments::CannotCache("crate-type", _)
+                ),
+                "{crate_type:?}"
+            );
+            match parse(crate_type, Some("x86_64-linux-mold")) {
+                CompilerArguments::Ok(a) => {
+                    assert_eq!(a.crate_types.linked.as_deref(), Some("x86_64-linux-mold"));
+                }
+                o => panic!("{crate_type:?}: got unexpected parse result: {o:?}"),
+            }
+        }
+
+        // An rlib isn't linked, so the variable leaves it alone.
+        match parse(Some("rlib"), Some("x86_64-linux-mold")) {
+            CompilerArguments::Ok(a) => assert_eq!(a.crate_types.linked, None),
+            o => panic!("Got unexpected parse result: {o:?}"),
+        }
+
+        // `cargo check` of a linked crate writes an .rmeta that can't be restored.
+        let args: Vec<OsString> = [
+            "--emit",
+            "dep-info,metadata",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "bin",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        let env_vars = vec![(
+            "SCCACHE_RUST_CRATE_TYPE_ALLOW_HASH".into(),
+            "x86_64-linux-mold".into(),
+        )];
+        assert!(matches!(
+            parse_arguments(&args, ".".as_ref(), &env_vars),
+            CompilerArguments::CannotCache("crate-type", _)
+        ));
+    }
+
+    #[test]
+    fn test_hash_crate_type_allow_hash() {
+        let f = TestFixture::new();
+        let key = |crate_type: &str, allow_hash: Option<&str>| {
+            let env_vars: Vec<(OsString, OsString)> = allow_hash
+                .into_iter()
+                .map(|v| ("SCCACHE_RUST_CRATE_TYPE_ALLOW_HASH".into(), v.into()))
+                .collect();
+            let res = hash_result_with(
+                &f,
+                &[
+                    "--emit",
+                    "link",
+                    "foo.rs",
+                    "--out-dir",
+                    "out",
+                    "--crate-name",
+                    "foo",
+                    "--crate-type",
+                    crate_type,
+                ],
+                &env_vars,
+                &[],
+                nothing,
+                MockStorage::new(None, false),
+            );
+            let (_, dist_command, _) = res
+                .compilation
+                .generate_compile_commands(&mut dist::PathTransformer::new(), false)
+                .unwrap();
+            assert_eq!(
+                dist_command.is_some(),
+                cfg!(feature = "dist-client") && crate_type == "lib"
+            );
+            res.key
+        };
+        // A linked crate is keyed by the variable's value.
+        assert_ne!(key("bin", Some("linker-a")), key("bin", Some("linker-b")));
+        assert_eq!(key("bin", Some("linker-a")), key("bin", Some("linker-a")));
+        // An rlib is keyed the same whatever the value, or without it.
+        assert_eq!(key("lib", None), key("lib", Some("linker-a")));
+        assert_eq!(key("lib", Some("linker-a")), key("lib", Some("linker-b")));
+    }
+
+    #[test]
     fn test_parse_arguments_color() {
         let h = parses!(
             "--emit",
@@ -4559,6 +4708,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 crate_types: CrateTypes {
                     rlib: true,
                     staticlib: false,
+                    linked: None,
                 },
                 dep_info: None,
                 emit,
@@ -4671,6 +4821,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                     crate_types: CrateTypes {
                         rlib: true,
                         staticlib: false,
+                        linked: None,
                     },
                     dep_info: None,
                     emit: ["link".to_string()].into_iter().collect(),
@@ -4760,6 +4911,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 crate_types: CrateTypes {
                     rlib: true,
                     staticlib: false,
+                    linked: None,
                 },
                 dep_info: Some("foo-abc.d".into()),
                 emit,
@@ -5957,6 +6109,7 @@ foo.rs:
             crate_types: CrateTypes {
                 rlib: true,
                 staticlib: false,
+                linked: None,
             },
             inputs: vec![
                 root.join("sysdeps/nptl/mod.rs"),

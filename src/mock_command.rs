@@ -54,7 +54,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
@@ -209,6 +209,20 @@ impl CommandChild for Child {
     }
 }
 
+/// Held for writing while a process is spawned, and for reading while a cache
+/// hit's output is open for writing. A child inherits every descriptor open at
+/// fork time until it execs, and while it holds an executable open for writing,
+/// cargo running that executable fails with ETXTBSY.
+static SPAWN_LOCK: RwLock<()> = RwLock::new(());
+
+/// Keep processes from being spawned while the guard lives, if the file about
+/// to be written has `mode` and is executable. Cargo runs a build script
+/// restored from the cache right away.
+pub(crate) fn hold_off_spawns(mode: Option<u32>) -> Option<RwLockReadGuard<'static, ()>> {
+    mode.filter(|mode| mode & 0o111 != 0)
+        .map(|_| SPAWN_LOCK.read().unwrap_or_else(PoisonError::into_inner))
+}
+
 pub struct AsyncCommand {
     inner: Option<Command>,
     jobserver: Client,
@@ -338,10 +352,11 @@ impl RunCommand for AsyncCommand {
         }
 
         let mut inner = tokio::process::Command::from(inner);
-        let child = inner
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("failed to spawn {:?}", inner))?;
+        let child = {
+            let _spawn_guard = SPAWN_LOCK.write().unwrap_or_else(PoisonError::into_inner);
+            inner.kill_on_drop(true).spawn()
+        }
+        .with_context(|| format!("failed to spawn {:?}", inner))?;
         if shared {
             token.mark_shared();
         }
@@ -705,6 +720,15 @@ mod test {
         })
         .join()
         .unwrap()
+    }
+
+    #[test]
+    fn test_hold_off_spawns_only_for_executables() {
+        assert!(super::hold_off_spawns(None).is_none());
+        assert!(super::hold_off_spawns(Some(0o644)).is_none());
+        let guard = super::hold_off_spawns(Some(0o755));
+        assert!(guard.is_some());
+        assert!(super::SPAWN_LOCK.try_write().is_err());
     }
 
     #[test]
