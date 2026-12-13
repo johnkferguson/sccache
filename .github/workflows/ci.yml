@@ -208,7 +208,7 @@ jobs:
           ./cargo-nextest nextest --version
 
       - name: "`grcov` ~ install"
-        if: ${{ ! matrix.no_coverage }}
+        if: ${{ ! matrix.no_coverage && github.repository == 'mozilla/sccache' }}
         shell: bash
         run: |
           GRCOV_VERSION="0.10.8"
@@ -277,13 +277,13 @@ jobs:
 
   # coverage:
       - name: Display coverage files
-        if: ${{ ! matrix.no_coverage }}
+        if: ${{ ! matrix.no_coverage && github.repository == 'mozilla/sccache' }}
         shell: bash
         run:
           grcov . -s . --binary-path $BINARY_DIR --output-type files $GRCOV_IGNORE_OPTION $GRCOV_EXCLUDE_OPTION | sort --unique
 
       - name: Generate coverage data (via `grcov`)
-        if: ${{ ! matrix.no_coverage }}
+        if: ${{ ! matrix.no_coverage && github.repository == 'mozilla/sccache' }}
         id: coverage
         shell: bash
         run: |
@@ -292,7 +292,7 @@ jobs:
           echo "report=${COVERAGE_REPORT_FILE}" >> $GITHUB_OUTPUT
 
       - name: Upload coverage results (to Codecov.io)
-        if: ${{ ! matrix.no_coverage }}
+        if: ${{ ! matrix.no_coverage && github.repository == 'mozilla/sccache' }}
         uses: codecov/codecov-action@v5
         with:
           files: ${{ steps.coverage.outputs.report }}
